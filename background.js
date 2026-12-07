@@ -88,7 +88,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message.type === "PLAYLIST_SONGS") {
-    loadPlaylistSongs(message.id)
+    loadPlaylistSongs(message.id, message.begin)
       .then(sendResponse)
       .catch(() => sendResponse({ ok: false, songs: [], message: "歌单歌曲没有读出来。" }));
     return true;
@@ -1348,6 +1348,36 @@ function songFrom(item) {
   };
 }
 
+const SONG_PAGE_SIZE = 50;
+
+function pageSpan(page) {
+  if (!page || typeof page !== "object") return 0;
+  const raw = Number(page.rawCount) || 0;
+  if (raw > 0) return raw;
+  return Array.isArray(page.songs) ? page.songs.length : 0;
+}
+
+function pageContinues(page, begin) {
+  const span = pageSpan(page);
+  if (!span) return false;
+  const total = Number(page.total) || 0;
+  if (total > 0) return begin + span < total;
+  return span >= SONG_PAGE_SIZE;
+}
+
+function playlistTotal(body) {
+  if (!body || typeof body !== "object") return 0;
+  const dir = body.dirinfo || body.dirInfo || {};
+  return Number(
+    body.total_song_num ||
+    body.totalNum ||
+    body.songnum ||
+    dir.total_song_num ||
+    dir.songnum ||
+    0
+  ) || 0;
+}
+
 async function fetchSongPage(id, begin, size) {
   const login = await readLogin();
   const data = await musicu({
@@ -1368,30 +1398,48 @@ async function fetchSongPage(id, begin, size) {
   const body = data && data.req_1 && data.req_1.data;
   const list = body && (body.songlist || body.songInfoList || body.songList);
   const songs = [];
-  if (Array.isArray(list)) {
+  const rawCount = Array.isArray(list) ? list.length : 0;
+  if (rawCount) {
     list.forEach((item) => {
       const song = songFrom(item);
       if (song) songs.push(song);
     });
   }
-  const total = Number(body && body.total_song_num) || 0;
-  return { songs, total };
+  return { songs, total: playlistTotal(body), rawCount };
 }
 
 async function fillPlaylist(id, playlistId) {
-  let begin = 50;
-  while (begin < 500 && deck && deck.playlistId === playlistId) {
+  let begin = deck && Array.isArray(deck.songs) ? deck.songs.length : 0;
+  const seen = new Set();
+  if (deck && Array.isArray(deck.songs)) {
+    deck.songs.forEach((song) => {
+      if (song && song.mid) seen.add(song.mid);
+    });
+  }
+  let guard = 0;
+  while (guard < 400 && deck && deck.playlistId === playlistId) {
+    guard += 1;
     let page;
     try {
-      page = await fetchSongPage(id, begin, 50);
+      page = await fetchSongPage(id, begin, SONG_PAGE_SIZE);
     } catch (err) {
       return;
     }
-    if (!deck || deck.playlistId !== playlistId || !page.songs.length) return;
-    deck.songs = deck.songs.concat(page.songs);
-    persistDeck();
-    if (page.songs.length < 50) return;
-    begin += 50;
+    if (!deck || deck.playlistId !== playlistId) return;
+    const batch = [];
+    page.songs.forEach((song) => {
+      if (!song || !song.mid || seen.has(song.mid)) return;
+      seen.add(song.mid);
+      batch.push(song);
+    });
+    if (batch.length) {
+      deck.songs = deck.songs.concat(batch);
+      persistDeck();
+    }
+    const span = pageSpan(page);
+    const next = begin + span;
+    if (!batch.length || !pageContinues(page, begin) || next <= begin) return;
+    begin = next;
   }
 }
 
@@ -1506,7 +1554,7 @@ async function playSearchSong(raw, options) {
       state: (started && started.state) || deckState()
     };
   }
-  if (sourceId && songs.length >= 50) fillPlaylist(sourceId, playlistId).catch(() => {});
+  if (sourceId) fillPlaylist(sourceId, playlistId).catch(() => {});
   return started;
 }
 
@@ -1751,20 +1799,25 @@ async function stopDeck() {
   }
 }
 
-async function loadPlaylistSongs(id) {
+async function loadPlaylistSongs(id, begin) {
   if (!id) return { ok: false, songs: [], message: "没有选中歌单。" };
   const login = await readLogin();
   if (!login.loggedIn) return { ok: false, reason: "guest", songs: [], message: "请先扫码登录。" };
+  const start = Math.max(0, Number(begin) || 0);
   let page;
   try {
-    page = await fetchSongPage(id, 0, 50);
+    page = await fetchSongPage(id, start, SONG_PAGE_SIZE);
   } catch (err) {
     return { ok: false, songs: [], message: "歌单歌曲没有读出来。" };
   }
+  const span = pageSpan(page);
   return {
     ok: true,
     songs: page.songs,
-    total: page.total || page.songs.length
+    total: page.total || 0,
+    begin: start,
+    next: start + span,
+    hasMore: pageContinues(page, start)
   };
 }
 
@@ -1797,7 +1850,7 @@ async function playPlaylist(id, name) {
     played: []
   };
   const started = await playAt(0);
-  if (page.songs.length === 50) fillPlaylist(id, playlistId).catch(() => {});
+  if (pageContinues(page, 0)) fillPlaylist(id, playlistId).catch(() => {});
   return started;
 }
 

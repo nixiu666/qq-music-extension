@@ -524,6 +524,7 @@ function showQr(response) {
 
 const playlistSongsCache = new Map();
 let expandedPlaylistId = "";
+let playlistLoadToken = 0;
 
 function isLikedPlaylist(playlist) {
   if (!playlist) return false;
@@ -532,58 +533,162 @@ function isLikedPlaylist(playlist) {
   return name === "我喜欢" || name.indexOf("我喜欢") !== -1;
 }
 
-function renderPlaylistSongs(host, songs, playlist) {
-  host.replaceChildren();
-  if (!songs.length) {
-    const empty = document.createElement("p");
-    empty.className = "hint pl-songs-hint";
-    empty.textContent = "这个歌单里暂时没有歌曲。";
-    host.append(empty);
-    return;
-  }
-  const queue = {
+function playlistQueue(songs, playlist) {
+  return {
     songs,
     playlistId: playlist && playlist.id ? String(playlist.id) : "",
     playlistName: playlist && playlist.name ? String(playlist.name) : ""
   };
+}
+
+function showPlaylistMessage(host, text) {
+  host.replaceChildren();
+  const hint = document.createElement("p");
+  hint.className = "hint pl-songs-hint";
+  hint.textContent = text;
+  host.append(hint);
+}
+
+function renderPlaylistSongs(host, songs, playlist, entry, options) {
+  const appendFrom = options && Number.isFinite(options.appendFrom) ? options.appendFrom : null;
+  const retryBegin = options && Number.isFinite(options.retryBegin) ? options.retryBegin : null;
   const liked = isLikedPlaylist(playlist);
-  const list = document.createElement("ul");
-  list.className = "pl-songs";
-  songs.forEach((song) => appendSongRow(list, song, "result pl-song", queue, { liked }));
-  host.append(list);
+  let list = host.querySelector(".pl-songs");
+  if (!songs.length) {
+    showPlaylistMessage(host, "这个歌单里暂时没有歌曲。");
+    return;
+  }
+  if (!list || appendFrom == null) {
+    const scrollTop = list ? list.scrollTop : 0;
+    host.replaceChildren();
+    list = document.createElement("ul");
+    list.className = "pl-songs";
+    list.setAttribute("aria-label", "歌单歌曲");
+    const queue = playlistQueue(songs, playlist);
+    songs.forEach((song) => appendSongRow(list, song, "result pl-song", queue, { liked }));
+    host.append(list);
+    list.scrollTop = scrollTop;
+  } else if (appendFrom < songs.length) {
+    const queue = playlistQueue(songs, playlist);
+    const pendingStatus = list.querySelector(".pl-songs-status");
+    if (pendingStatus) pendingStatus.remove();
+    songs.slice(appendFrom).forEach((song) => appendSongRow(list, song, "result pl-song", queue, { liked }));
+  }
+  let status = list.querySelector(".pl-songs-status");
+  const hasMore = Boolean(entry && entry.hasMore);
+  if (!hasMore && retryBegin == null) {
+    if (status) status.remove();
+    return;
+  }
+  if (!status) {
+    status = document.createElement("li");
+    status.className = "pl-songs-status";
+    list.append(status);
+  }
+  status.replaceChildren();
+  if (retryBegin != null) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "pl-more";
+    button.textContent = "继续加载";
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      button.disabled = true;
+      button.textContent = "正在加载…";
+      loadPlaylistSongs(playlist, host, { begin: retryBegin });
+    });
+    status.append(button);
+    return;
+  }
+  const total = entry && entry.total > songs.length ? entry.total : 0;
+  const hint = document.createElement("p");
+  hint.className = "hint pl-songs-hint";
+  hint.textContent = total
+    ? "正在加载其余歌曲… " + songs.length + " / " + total
+    : "正在加载其余歌曲… 已显示 " + songs.length + " 首";
+  status.append(hint);
 }
 
 async function loadPlaylistSongs(item, panel, options) {
   const id = String(item.id);
   const force = Boolean(options && options.force);
-  if (!force && playlistSongsCache.has(id)) {
-    renderPlaylistSongs(panel, playlistSongsCache.get(id), item);
-    return true;
+  const token = ++playlistLoadToken;
+  if (force) playlistSongsCache.delete(id);
+
+  let entry = playlistSongsCache.get(id);
+  const resumeAt = options && Number.isFinite(options.begin) ? options.begin : null;
+  if (entry && entry.songs.length && resumeAt == null) {
+    renderPlaylistSongs(panel, entry.songs, item, entry);
+    if (!entry.hasMore) return true;
+  } else if (!entry || !entry.songs.length) {
+    showPlaylistMessage(panel, "正在读取歌曲…");
+    entry = entry || { songs: [], total: 0, next: 0, hasMore: true };
   }
 
-  panel.replaceChildren();
-  const loading = document.createElement("p");
-  loading.className = "hint pl-songs-hint";
-  loading.textContent = "正在读取歌曲…";
-  panel.append(loading);
-
-  let response;
-  try {
-    response = await chrome.runtime.sendMessage({ type: "PLAYLIST_SONGS", id: item.id });
-  } catch (err) {
-    if (expandedPlaylistId !== id) return false;
-    loading.textContent = "歌单歌曲没有读出来。";
-    return false;
+  let begin = resumeAt == null ? entry.next : resumeAt;
+  let pages = 0;
+  while (token === playlistLoadToken && expandedPlaylistId === id && entry.hasMore) {
+    pages += 1;
+    if (pages > 200) {
+      renderPlaylistSongs(panel, entry.songs, item, entry, {
+        appendFrom: entry.songs.length,
+        retryBegin: begin
+      });
+      return false;
+    }
+    let response;
+    try {
+      response = await chrome.runtime.sendMessage({
+        type: "PLAYLIST_SONGS",
+        id: item.id,
+        begin
+      });
+    } catch (err) {
+      if (token !== playlistLoadToken || expandedPlaylistId !== id) return false;
+      if (!entry.songs.length) {
+        showPlaylistMessage(panel, "歌单歌曲没有读出来。");
+        return false;
+      }
+      renderPlaylistSongs(panel, entry.songs, item, entry, {
+        appendFrom: entry.songs.length,
+        retryBegin: begin
+      });
+      return false;
+    }
+    if (token !== playlistLoadToken || expandedPlaylistId !== id) return false;
+    if (!response || !response.ok) {
+      const fail = (response && response.message) || "歌单歌曲没有读出来。";
+      if (!entry.songs.length) {
+        showPlaylistMessage(panel, fail);
+        return false;
+      }
+      renderPlaylistSongs(panel, entry.songs, item, entry, {
+        appendFrom: entry.songs.length,
+        retryBegin: begin
+      });
+      return false;
+    }
+    const pageSongs = Array.isArray(response.songs) ? response.songs : [];
+    const seen = new Set(entry.songs.map((song) => song && song.mid));
+    const before = entry.songs.length;
+    pageSongs.forEach((song) => {
+      if (!song || !song.mid || seen.has(song.mid)) return;
+      seen.add(song.mid);
+      entry.songs.push(song);
+    });
+    const reportedTotal = Number(response.total) || 0;
+    if (reportedTotal > entry.total) entry.total = reportedTotal;
+    let next = Number(response.next);
+    if (!Number.isFinite(next) || next <= begin) next = begin + pageSongs.length;
+    const added = entry.songs.length - before;
+    entry.next = next;
+    entry.hasMore = Boolean(response.hasMore) && added > 0 && next > begin;
+    playlistSongsCache.set(id, entry);
+    renderPlaylistSongs(panel, entry.songs, item, entry, { appendFrom: before });
+    if (!entry.hasMore) return true;
+    begin = next;
   }
-  if (expandedPlaylistId !== id) return false;
-  if (!response || !response.ok) {
-    loading.textContent = (response && response.message) || "歌单歌曲没有读出来。";
-    return false;
-  }
-  const songs = Array.isArray(response.songs) ? response.songs : [];
-  playlistSongsCache.set(id, songs);
-  renderPlaylistSongs(panel, songs, item);
-  return true;
+  return token === playlistLoadToken;
 }
 
 async function togglePlaylist(item, row, panel, toggle) {
